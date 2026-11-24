@@ -1,0 +1,13 @@
+
+node_modules/
+
+.yarn/*
+!.yarn/patches/
+
+dist/
+
+coverage/
+.compat-results.json
+benchmarks/results/*
+!benchmarks/results/.gitkeep
+*.tsbuildinfo
