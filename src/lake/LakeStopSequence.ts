@@ -36,8 +36,7 @@ export class LakeStopSequence {
   }
 
   /**
-   * Returns the signature the lake analyzer uses to deduplicate stop
-   * sequences that contain the same expression instances in the same order.
+   * Returns a signature based on the expression instances in matching order.
    */
   public signature(): string {
     return this.signatureValue;
