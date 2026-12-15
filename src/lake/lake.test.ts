@@ -3,7 +3,7 @@ import { GrammarBuilder } from '../builder/GrammarBuilder';
 
 describe('lake matching', () => {
   it('parses and preserves surrounding source around a lake', () => {
-    const builder = GrammarBuilder.create();
+    const builder = new GrammarBuilder();
     const grammar = builder
       .grammar('Start')
       .rule(
@@ -27,7 +27,7 @@ describe('lake matching', () => {
   });
 
   it('uses a named lake profile as water and records its water node', () => {
-    const builder = GrammarBuilder.create();
+    const builder = new GrammarBuilder();
     const grammar = builder
       .lakeRule('BodyWater', builder.regex('[^{}]+'))
       .grammar('Start')
@@ -51,7 +51,7 @@ describe('lake matching', () => {
   });
 
   it('reports the expected closing delimiter when a lake cannot stop', () => {
-    const builder = GrammarBuilder.create();
+    const builder = new GrammarBuilder();
     const grammar = builder
       .grammar('Start')
       .rule(
