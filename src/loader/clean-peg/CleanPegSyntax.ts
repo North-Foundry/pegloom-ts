@@ -1,82 +1,96 @@
 import type { AstNode } from '../../ast/AstNode';
 import { GrammarBuilder } from '../../builder/GrammarBuilder';
-import { GrammarSyntaxError } from '../../error/GrammarSyntaxError';
-import { AbstractExpression } from '../../expression/AbstractExpression';
 import type { ExpressionInterface } from '../../expression/ExpressionInterface';
 import type { ParseContext } from '../../parser/ParseContext';
-import type { CleanPegToken } from './CleanPegToken';
-
-/*
- * The parser works on strings. Represent each token with one UTF-16 code
- * unit so a match offset indexes the original token and its source location.
- * The EOF identifier has its own symbol because it cannot start a capture.
- */
-const symbols = {
-  NEWLINE: '\n',
-  IDENT: 'I',
-  END: 'E',
-  STRING: 'S',
-  REGEX: 'R',
-  EQUAL: '=',
-  SLASH: '/',
-  QUESTION: '?',
-  STAR: '*',
-  PLUS: '+',
-  LPAREN: '(',
-  RPAREN: ')',
-  TILDE: '~',
-  LT: '<',
-  GT: '>',
-  AT: '@',
-} as const;
-
-class SyntaxExpectation extends Error {
-  constructor(
-    readonly offset: number,
-    message: string,
-  ) {
-    super(message);
-  }
-}
+import {
+  RequiredSyntax,
+  type UnexpectedCharacterMatcher,
+} from '../error/RequiredSyntax';
+import { SyntaxExpectation } from '../error/SyntaxExpectation';
+import { createGrammarSyntaxError } from '../error/grammarSyntaxError';
 
 /**
- * Reports missing syntax once the enclosing production has recognized
- * its prefix, such as a group that starts with an opening parenthesis.
+ * Characters that can begin a CleanPeg token other than an identifier or a
+ * double-quoted string literal.
  */
-class RequiredSyntax extends AbstractExpression {
-  constructor(private readonly message: string) {
-    super();
-  }
-
-  override match(_context: ParseContext, offset: number): never {
-    throw new SyntaxExpectation(offset, this.message);
-  }
-
-  override describe(): string {
-    return this.message;
-  }
-}
+const cleanPegTokenPunctuation = new Set([
+  '=',
+  '/',
+  '?',
+  '*',
+  '+',
+  '(',
+  ')',
+  '~',
+  '<',
+  '>',
+  '@',
+]);
 
 /**
- * Declares the syntax of a CleanPeg file. Named productions become AST nodes
- * that the loader translates into the user's grammar.
+ * Reports a character that cannot begin a CleanPeg token while a syntax rule
+ * is expecting another construct.
+ */
+const cleanPegUnexpectedCharacter: UnexpectedCharacterMatcher = (
+  context: ParseContext,
+  offset: number,
+) => {
+  const input = context.input();
+  if (offset >= input.length) {
+    return null;
+  }
+  const char = String.fromCodePoint(input.codePointAt(offset)!);
+  const startsToken =
+    /[A-Za-z_]/.test(char) ||
+    char === '"' ||
+    cleanPegTokenPunctuation.has(char);
+  if (char === '\n' || startsToken) {
+    return null;
+  }
+  return `unexpected character "${char}"`;
+};
+
+/**
+ * Declares the lexical and syntactic rules of a CleanPeg file directly over
+ * its source characters. Named productions become AST nodes for the loader.
  */
 function buildCleanPegSyntax() {
   const g = new GrammarBuilder();
-  const token = (type: keyof typeof symbols) => g.literal(symbols[type]);
   const ref = (name: string) => g.ref(name);
+  const identifierPattern = g.regex('[A-Za-z_][A-Za-z0-9_]*');
+  const doubleQuotedOpen = '"(?:\\\\[\\s\\S]|[^"\\\\\\n])*';
+  const doubleQuoted = doubleQuotedOpen + '"';
+  const singleQuotedOpen = "'(?:\\\\[\\s\\S]|[^'\\\\\\n])*";
+  const singleQuoted = singleQuotedOpen + "'";
+  const stringPattern = doubleQuoted + 'i?';
+  const regexPattern = 'r(?:' + singleQuoted + '|' + doubleQuoted + ')i?';
+  const regexOpenPattern =
+    'r(?:' + singleQuotedOpen + '|' + doubleQuotedOpen + ')';
+
+  /*
+   * Horizontal whitespace and comments are consumed after every token.
+   * Newlines stay explicit because they terminate rules and annotations.
+   */
+  const trivia = g.zeroOrMore(
+    g.choice(g.regex('[ \\t\\r]+'), g.regex('#[^\\n]*')),
+  );
+  const token = (expression: ExpressionInterface) => g.seq(expression, trivia);
   const expect = (expression: ExpressionInterface, message: string) =>
-    g.choice(expression, new RequiredSyntax(message));
-  const lineBreak = token('NEWLINE');
+    g.choice(
+      expression,
+      new RequiredSyntax(message, cleanPegUnexpectedCharacter),
+    );
+  const lineBreak = g.seq(g.literal('\n'), trivia);
   const newlines = g.zeroOrMore(lineBreak);
-  const end = g.eof();
-  const lineEnd = g.choice(g.and(lineBreak), end);
+  const end = g.seq(trivia, g.eof());
+  const lineEnd = g.choice(g.and(g.literal('\n')), g.and(g.eof()));
   const declaration = g.choice(ref('LakeDeclaration'), ref('RuleDeclaration'));
 
   return g
     .rule(
       'Document',
       g.seq(
+        trivia,
         newlines,
         g.zeroOrMore(g.seq(g.not(end), declaration, newlines)),
         end,
@@ -85,10 +99,10 @@ function buildCleanPegSyntax() {
     .rule(
       'LakeDeclaration',
       g.seq(
-        token('LT'),
-        ref('Name'),
-        token('GT'),
-        token('EQUAL'),
+        token(g.literal('<')),
+        token(ref('Identifier')),
+        token(g.literal('>')),
+        token(g.literal('=')),
         ref('Choice'),
         expect(lineEnd, 'expected end of lake declaration'),
       ),
@@ -97,8 +111,8 @@ function buildCleanPegSyntax() {
       'RuleDeclaration',
       g.seq(
         g.zeroOrMore(ref('Annotation')),
-        expect(ref('Name'), 'expected rule name'),
-        expect(token('EQUAL'), 'expected "=" after rule name'),
+        expect(token(ref('Identifier')), 'expected rule name'),
+        expect(token(g.literal('=')), 'expected "=" after rule name'),
         ref('Choice'),
         expect(lineEnd, 'expected end of rule'),
       ),
@@ -106,17 +120,17 @@ function buildCleanPegSyntax() {
     .rule(
       'Annotation',
       g.seq(
-        token('AT'),
-        expect(ref('Name'), 'expected annotation name after "@"'),
+        token(g.literal('@')),
+        expect(token(ref('Identifier')), 'expected annotation name after "@"'),
         newlines,
       ),
     )
-    .rule('Name', g.choice(token('IDENT'), token('END')))
+    .rule('Identifier', identifierPattern)
     .rule(
       'Choice',
       g.seq(
         ref('Sequence'),
-        g.zeroOrMore(g.seq(token('SLASH'), ref('Sequence'))),
+        g.zeroOrMore(g.seq(token(g.literal('/')), ref('Sequence'))),
       ),
     )
     .rule(
@@ -126,57 +140,87 @@ function buildCleanPegSyntax() {
         g.zeroOrMore(ref('Postfix')),
       ),
     )
-    .rule('Postfix', g.seq(ref('Primary'), g.optional(ref('Quantifier'))))
     .rule(
-      'Quantifier',
-      g.choice(token('QUESTION'), token('STAR'), token('PLUS')),
+      'Postfix',
+      g.seq(
+        ref('Primary'),
+        g.optional(
+          g.choice(
+            token(ref('Question')),
+            token(ref('Star')),
+            token(ref('Plus')),
+          ),
+        ),
+      ),
     )
+    .rule('Question', g.literal('?'))
+    .rule('Star', g.literal('*'))
+    .rule('Plus', g.literal('+'))
     .rule(
       'Primary',
       g.choice(
-        ref('String'),
-        ref('Regex'),
-        ref('EndOfInput'),
+        token(ref('String')),
+        token(ref('Regex')),
+        token(ref('EndOfInput')),
         ref('Capture'),
-        ref('Reference'),
+        token(ref('Reference')),
         ref('Lake'),
         ref('Group'),
       ),
     )
-    .rule('String', token('STRING'))
-    .rule('Regex', token('REGEX'))
-    .rule('EndOfInput', token('END'))
+    .rule(
+      'String',
+      g.choice(
+        g.regex(stringPattern),
+        g.seq(
+          g.regex(doubleQuotedOpen),
+          new RequiredSyntax('unclosed string literal'),
+        ),
+      ),
+    )
+    .rule(
+      'Regex',
+      g.choice(
+        g.regex(regexPattern),
+        g.seq(
+          g.regex(regexOpenPattern),
+          new RequiredSyntax('unclosed regex literal'),
+        ),
+      ),
+    )
+    .rule('EndOfInput', g.seq(g.literal('EOF'), g.not(g.regex('[A-Za-z0-9_]'))))
     .rule(
       'Capture',
       g.seq(
-        token('IDENT'),
-        token('AT'),
+        token(ref('Identifier')),
+        token(g.literal('@')),
         expect(ref('Primary'), 'expected expression'),
       ),
     )
-    .rule('Reference', token('IDENT'))
+    .rule('Reference', identifierPattern)
     .rule(
       'Lake',
-      g.choice(
-        token('TILDE'),
-        g.seq(
-          token('LT'),
-          g.choice(
-            token('GT'),
-            g.seq(
-              expect(ref('Name'), 'expected lake name after "<"'),
-              expect(token('GT'), 'expected ">" after lake name'),
-            ),
-          ),
-        ),
+      g.choice(ref('TildeLake'), ref('UnnamedAngleLake'), ref('NamedLake')),
+    )
+    .rule('TildeLake', token(g.literal('~')))
+    .rule(
+      'UnnamedAngleLake',
+      g.seq(token(g.literal('<')), token(g.literal('>'))),
+    )
+    .rule(
+      'NamedLake',
+      g.seq(
+        token(g.literal('<')),
+        expect(token(ref('Identifier')), 'expected lake name after "<"'),
+        expect(token(g.literal('>')), 'expected ">" after lake name'),
       ),
     )
     .rule(
       'Group',
       g.seq(
-        token('LPAREN'),
+        token(g.literal('(')),
         ref('Choice'),
-        expect(token('RPAREN'), 'expected ")" after grouped expression'),
+        expect(token(g.literal(')')), 'expected ")" after grouped expression'),
       ),
     )
     .build();
@@ -185,41 +229,32 @@ function buildCleanPegSyntax() {
 const cleanPegSyntax = buildCleanPegSyntax();
 
 /**
- * Runs the shared parser over the token symbols and maps syntax failures
- * back to positions in the original CleanPeg source.
+ * Runs the shared parser over the CleanPeg source and returns its syntax AST.
+ * Syntax failures become positioned GrammarSyntaxError diagnostics.
  */
-export function parseCleanPegSyntax(tokens: readonly CleanPegToken[]): AstNode {
-  const tokenSymbols: Readonly<Record<string, string>> = symbols;
-  const input = tokens
-    .slice(0, -1)
-    .map((token) => {
-      const type =
-        token.type === 'IDENT' && token.lexeme === 'EOF' ? 'END' : token.type;
-      const symbol = tokenSymbols[type];
-      if (symbol === undefined) {
-        throw new Error(`Unknown CleanPeg token type: ${type}`);
-      }
-      return symbol;
-    })
-    .join('');
-
+export function parseCleanPegSyntax(source: string): AstNode {
   try {
-    const result = cleanPegSyntax.parse(input);
+    const result = cleanPegSyntax.parse(source);
     const root = result.node();
     if (root !== null) {
       return root;
     }
-    const error = result.error()!;
-    throw new SyntaxExpectation(error.offset(), error.message());
+    const error = result.error();
+    const offset = error?.offset() ?? source.length;
+    throw createGrammarSyntaxError(
+      'CleanPeg',
+      source,
+      offset,
+      'invalid syntax',
+    );
   } catch (error) {
     if (!(error instanceof SyntaxExpectation)) {
       throw error;
     }
-    const token = tokens[error.offset] ?? tokens[tokens.length - 1]!;
-    throw new GrammarSyntaxError(
+    throw createGrammarSyntaxError(
       'CleanPeg',
-      token.line,
-      token.column,
+      source,
+      error.offset,
       error.message,
     );
   }

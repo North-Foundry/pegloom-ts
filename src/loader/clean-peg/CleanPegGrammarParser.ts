@@ -1,11 +1,10 @@
 import { GrammarBuilder } from '../../builder/GrammarBuilder';
 import type { ExpressionInterface } from '../../expression/ExpressionInterface';
-import { GrammarSyntaxError } from '../../error/GrammarSyntaxError';
 import type { Grammar } from '../../grammar/Grammar';
-import type { CleanPegToken } from './CleanPegToken';
-import { CleanPegTokenizer } from './CleanPegTokenizer';
 import type { AstNode } from '../../ast/AstNode';
 import { parseCleanPegSyntax } from './CleanPegSyntax';
+import { decodeStringEscapes } from '../stringEscapes';
+import { createGrammarSyntaxError } from '../error/grammarSyntaxError';
 
 type Annotations = {
   water: boolean;
@@ -14,16 +13,16 @@ type Annotations = {
 };
 
 /**
- * Loads a CleanPeg grammar by parsing its tokens with the declared CleanPeg
+ * Loads a CleanPeg grammar by parsing its source with the declared CleanPeg
  * syntax, then translating the resulting AST into rules and expressions.
  */
 export class CleanPegGrammarParser {
   /**
-   * Retains the original tokens for literal values and source diagnostics.
-   * The syntax AST uses token indices as offsets.
+   * Retains the source for literal values and diagnostics. The syntax AST
+   * offsets are UTF-16 indices directly into this source.
    */
   private constructor(
-    private readonly tokens: readonly CleanPegToken[],
+    private readonly source: string,
     private readonly builder: GrammarBuilder,
     private readonly startRule: string | null,
     private readonly skipExpression: ExpressionInterface | null,
@@ -39,12 +38,11 @@ export class CleanPegGrammarParser {
     skipPattern: string | null = '[ \\t\\r\\n]*',
   ): Grammar {
     const builder = new GrammarBuilder();
-    const tokens = new CleanPegTokenizer(source).tokenize();
     const skipExpression =
       skipPattern === null ? null : builder.regex(skipPattern);
-    const syntax = parseCleanPegSyntax(tokens);
+    const syntax = parseCleanPegSyntax(source);
     return new CleanPegGrammarParser(
-      tokens,
+      source,
       builder,
       startRule,
       skipExpression,
@@ -60,11 +58,11 @@ export class CleanPegGrammarParser {
     for (const declaration of syntax.children()) {
       const parts = declaration.children();
       const name = parts.at(-2)!;
-      const ruleName = this.tokenAt(name.startOffset()).lexeme;
+      const ruleName = this.nodeText(name);
       const annotations =
         declaration.name() === 'LakeDeclaration'
           ? null
-          : this.parseAnnotations(parts.slice(0, -2), name.startOffset());
+          : this.parseAnnotations(parts.slice(0, -2));
       const expression = this.parseExpression(parts.at(-1)!);
       if (annotations === null || annotations.lake) {
         this.builder.lakeRule(ruleName, expression);
@@ -80,10 +78,10 @@ export class CleanPegGrammarParser {
     }
 
     if (firstRule === null) {
-      throw new GrammarSyntaxError(
+      throw createGrammarSyntaxError(
         'CleanPeg',
-        1,
-        1,
+        this.source,
+        0,
         'grammar does not contain any rule',
       );
     }
@@ -91,32 +89,34 @@ export class CleanPegGrammarParser {
   }
 
   /**
-   * Interprets annotations and reports incompatible settings at the same
-   * token positions used when reading them from source.
+   * Interprets annotations and rejects unknown or conflicting settings at the
+   * offending annotation.
    */
-  private parseAnnotations(
-    nodes: readonly AstNode[],
-    nextOffset: number,
-  ): Annotations {
+  private parseAnnotations(nodes: readonly AstNode[]): Annotations {
     let water = false;
     let lake = false;
+    let waterOffset: number | null = null;
+    let lakeOffset: number | null = null;
     let ignoreCase: boolean | null = null;
     for (const node of nodes) {
       const name = node.children()[0]!;
-      const annotation = this.tokenAt(name.startOffset()).lexeme;
+      const annotation = this.nodeText(name);
+      const offset = name.startOffset();
       switch (annotation) {
         case 'water':
           water = true;
+          waterOffset ??= offset;
           break;
         case 'lake':
           lake = true;
+          lakeOffset ??= offset;
           break;
         case 'sensitive':
         case 'insensitive': {
           const setting = annotation === 'insensitive';
           if (ignoreCase !== null && ignoreCase !== setting) {
             this.syntaxAt(
-              name.endOffset(),
+              offset,
               'annotations "@insensitive" and "@sensitive" cannot be combined on the same rule',
             );
           }
@@ -124,15 +124,12 @@ export class CleanPegGrammarParser {
           break;
         }
         default:
-          this.syntaxAt(
-            name.endOffset(),
-            `unsupported annotation "@${annotation}"`,
-          );
+          this.syntaxAt(offset, `unsupported annotation "@${annotation}"`);
       }
     }
     if (water && lake) {
       this.syntaxAt(
-        nextOffset,
+        Math.max(waterOffset!, lakeOffset!),
         'annotations "@water" and "@lake" cannot be combined on the same rule',
       );
     }
@@ -141,7 +138,7 @@ export class CleanPegGrammarParser {
 
   /**
    * Translates syntax nodes into the user's PEG expressions. The AST supplies
-   * operand order and precedence, and original tokens supply decoded values.
+   * operand order and precedence, and the source supplies literal values.
    */
   private parseExpression(node: AstNode): ExpressionInterface {
     switch (node.name()) {
@@ -165,35 +162,39 @@ export class CleanPegGrammarParser {
       case 'Group':
         return this.parseExpression(node.children()[0]!);
       case 'String': {
-        const token = this.tokenAt(node.startOffset());
-        return this.wrapSkippable(
-          this.builder.literal(token.lexeme, token.ignoreCase),
-        );
+        const raw = this.nodeText(node);
+        const ignoreCase = raw.endsWith('i') ? true : null;
+        const closingQuote = raw.length - (ignoreCase ? 2 : 1);
+        const value = decodeStringEscapes(raw.slice(1, closingQuote));
+        return this.wrapSkippable(this.builder.literal(value, ignoreCase));
       }
       case 'Regex': {
-        const token = this.tokenAt(node.startOffset());
-        return this.wrapSkippable(
-          this.builder.regex(token.lexeme, token.ignoreCase),
-        );
+        const raw = this.nodeText(node);
+        const ignoreCase = raw.endsWith('i') ? true : null;
+        const closingQuote = raw.length - (ignoreCase ? 2 : 1);
+        const pattern = raw.slice(2, closingQuote);
+        return this.wrapSkippable(this.builder.regex(pattern, ignoreCase));
       }
       case 'Reference':
-        return this.wrapSkippable(
-          this.builder.ref(this.tokenAt(node.startOffset()).lexeme),
-        );
+        return this.wrapSkippable(this.builder.ref(this.nodeText(node)));
       case 'EndOfInput':
         return this.wrapSkippable(this.builder.eof());
       case 'Lake': {
-        const name = node.children()[0];
-        return this.wrapSkippable(
-          this.builder.lake(
-            name === undefined ? null : this.tokenAt(name.startOffset()).lexeme,
-          ),
-        );
+        const variant = node.children()[0]!;
+        if (variant.name() === 'NamedLake') {
+          return this.wrapSkippable(
+            this.builder.lake(this.nodeText(variant.children()[0]!)),
+          );
+        }
+        return this.wrapSkippable(this.builder.lake());
       }
       case 'Capture': {
-        const name = this.tokenAt(node.startOffset()).lexeme;
+        const [name, expression] = node.children();
         return this.wrapSkippable(
-          this.builder.capture(name, this.parseExpression(node.children()[0]!)),
+          this.builder.capture(
+            this.nodeText(name!),
+            this.parseExpression(expression!),
+          ),
         );
       }
       default:
@@ -202,7 +203,7 @@ export class CleanPegGrammarParser {
   }
 
   /**
-   * Applies the postfix quantifier to the complete primary expression.
+   * Applies the optional postfix quantifier to the complete primary expression.
    */
   private parsePostfix(node: AstNode): ExpressionInterface {
     const [primary, quantifier] = node.children();
@@ -210,16 +211,15 @@ export class CleanPegGrammarParser {
     if (quantifier === undefined) {
       return expression;
     }
-    const { type } = this.tokenAt(quantifier.startOffset());
-    switch (type) {
-      case 'QUESTION':
+    switch (quantifier.name()) {
+      case 'Question':
         return this.builder.optional(expression);
-      case 'STAR':
+      case 'Star':
         return this.builder.zeroOrMore(expression);
-      case 'PLUS':
+      case 'Plus':
         return this.builder.oneOrMore(expression);
       default:
-        throw new Error(`Unexpected CleanPeg quantifier: ${type}`);
+        throw new Error(`Unexpected CleanPeg quantifier: ${quantifier.name()}`);
     }
   }
 
@@ -234,17 +234,16 @@ export class CleanPegGrammarParser {
   }
 
   /**
-   * Looks up the original token at a syntax-tree offset, including EOF.
+   * Extracts a token's original text from the source using its AST offsets.
    */
-  private tokenAt(offset: number): CleanPegToken {
-    return this.tokens[offset]!;
+  private nodeText(node: AstNode): string {
+    return this.source.slice(node.startOffset(), node.endOffset());
   }
 
   /**
-   * Reports a semantic error at the corresponding token in the source.
+   * Reports a semantic error at a source offset in the grammar.
    */
   private syntaxAt(offset: number, message: string): never {
-    const token = this.tokenAt(offset);
-    throw new GrammarSyntaxError('CleanPeg', token.line, token.column, message);
+    throw createGrammarSyntaxError('CleanPeg', this.source, offset, message);
   }
 }

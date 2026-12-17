@@ -57,4 +57,45 @@ describe('CleanPeg grammar syntax', () => {
       'Invalid CleanPeg syntax at line 2, column 19: expected ")" after grouped expression',
     );
   });
+
+  it('reads escaped strings, raw regex patterns, comments and case suffixes', () => {
+    const grammar = new CleanPegGrammarLoader().fromString(
+      [
+        '# header',
+        'Start = Quoted RegexDigits CaseSuffix EOF # trailing',
+        'Quoted = "\\"ok\\""',
+        "RegexDigits = r'\\d+'",
+        '@sensitive',
+        'CaseSuffix = "ab"i',
+      ].join('\n'),
+    );
+
+    expect(grammar.parse('"ok" 123 AB').isSuccess()).toBe(true);
+    expect(grammar.parse('"ok" 123 ab').isSuccess()).toBe(true);
+    expect(grammar.parse('"ok" abc AB').isSuccess()).toBe(false);
+
+    const numeric = new CleanPegGrammarLoader().fromString(
+      'Start = "\\x41\\101" EOF',
+    );
+    expect(numeric.parse('AA').isSuccess()).toBe(true);
+  });
+
+  it('counts UTF-16 columns and reports unclosed literals', () => {
+    const unclosedGroup = () =>
+      new CleanPegGrammarLoader().fromString('Start = ("😀" / "a"\n');
+    expect(unclosedGroup).toThrow(GrammarSyntaxError);
+    expect(unclosedGroup).toThrow(
+      'Invalid CleanPeg syntax at line 1, column 20: expected ")" after grouped expression',
+    );
+    expect(() =>
+      new CleanPegGrammarLoader().fromString('Start = "abc'),
+    ).toThrow(
+      'Invalid CleanPeg syntax at line 1, column 13: unclosed string literal',
+    );
+    expect(() =>
+      new CleanPegGrammarLoader().fromString("Start = r'abc"),
+    ).toThrow(
+      'Invalid CleanPeg syntax at line 1, column 14: unclosed regex literal',
+    );
+  });
 });
