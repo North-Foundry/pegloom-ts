@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { GrammarSyntaxError } from '../../error/GrammarSyntaxError';
 import { PegGrammarLoader } from './PegGrammarLoader';
+import { PegGrammarParser } from './PegGrammarParser';
 
 const expectSyntaxError = (source: string, message: string) => {
   const load = () => new PegGrammarLoader().fromString(source);
@@ -32,6 +33,35 @@ describe('Classic PEG grammar syntax', () => {
     expect(grammar.rule('Last')?.ignoreCase()).toBe(true);
     expect(grammar.parse('YES', 'Last').isSuccess()).toBe(true);
     expect(grammar.parse('yes', 'Last').isSuccess()).toBe(true);
+  });
+
+  it('parses recursive grammars and water rules referenced by lakes', () => {
+    const grammar = PegGrammarParser.parse(
+      'Start <- "{" <Body> "}"\n@water\nQuoted <- \'"\' [^"]* \'"\'',
+    );
+    expect(grammar.startRule()).toBe('Start');
+    expect(grammar.parse('{foo "bar" baz}').isSuccess()).toBe(true);
+
+    const recursive = PegGrammarParser.parse(
+      'Program <- "block" Spacing Identifier Spacing "{" Spacing Statement* Spacing "}"\nStatement <- !"}" .\nSpacing <- [ \\t\\r\\n]*\nIdentifier <- [a-zA-Z_]+',
+    );
+    expect(recursive.parse('block main { }').isSuccess()).toBe(true);
+  });
+
+  it('inherits and overrides case annotations across rule references', () => {
+    const insensitive = PegGrammarParser.parse(
+      '@insensitive\nStart <- Prefix\nPrefix <- "abc"',
+    );
+    expect(insensitive.parse('ABC').isSuccess()).toBe(true);
+
+    const sensitive = PegGrammarParser.parse(
+      '@insensitive\nStart <- SensitivePart\n@sensitive\nSensitivePart <- "Ab"',
+    );
+    expect(sensitive.parse('Ab').isSuccess()).toBe(true);
+    expect(sensitive.parse('ab').isSuccess()).toBe(false);
+
+    const terminal = PegGrammarParser.parse('@sensitive\nStart <- "ab"i');
+    expect(terminal.parse('AB').isSuccess()).toBe(true);
   });
 
   it('supports named lake profiles declared with <- and keeps literal whitespace', () => {
@@ -112,5 +142,10 @@ describe('Classic PEG grammar syntax', () => {
       'Start <- [abc',
       'Invalid PEG syntax at line 1, column 14: unterminated character class',
     );
+  });
+
+  it('parses source strings through the loader', () => {
+    const grammar = new PegGrammarLoader().fromString('Start <- "ok"');
+    expect(grammar.parse('ok').isSuccess()).toBe(true);
   });
 });
